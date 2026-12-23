@@ -12,12 +12,12 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
-// @grant        GM_listValues
+// @grant        unsafeWindow
 // @downloadURL  https://github.com/ddvcx/sh/raw/m/js/0-工具.js
 // ==/UserScript==
 
 const C = {
-    Color: "#b3b3b3",        // 已读链接颜色
+    Color: "#b3b3b3",        // 已读链接染色
     Block: [                 // 内容屏蔽规则
         "baijiahao",
         /大促|[0-9]首付/,
@@ -38,6 +38,7 @@ const C = {
     'use strict';
     const State = {};
     const MenuIds = {};
+    const isTop = window.self === window.top; // 是否顶层页面
     const Menus = {
         color:   ['已读颜色', true],
         block:   ['链接屏蔽', true],
@@ -49,12 +50,12 @@ const C = {
     function init() {
         Object.keys(Menus).forEach(k => {
             if (k === 'paste' || k === 'alive') {
-                State[k] = sessionStorage.getItem('0_' + k) === 'true';
+                State[k] = isTop && sessionStorage.getItem('0_' + k) === 'true';
             } else {
-                State[k] = GM_getValue('0_' + k, true);
+                State[k] = GM_getValue('0_' + k, k !== 'unlock');
             }
         });
-        refreshMenus();
+        if(isTop) refreshMenus();
         if(State.color) initColor();
         if(State.block) initBlockRegex();
         if(State.color || State.block) setupObserver();
@@ -148,7 +149,7 @@ const C = {
         }
     }
     window.addEventListener('mousedown', e => {
-        if(State.color) {
+        if(State.color && e.button < 2) {
             const a = e.target.closest('a');
             if(a && a.href) {
                 a.classList.add('gm-visited');
@@ -171,7 +172,9 @@ const C = {
     function setupObserver() {
         let blockTimer = null;
         const pendingNodes = new Set();
+        const pendingUp = new Set(); // 内容有变化、需向上复查的元素
         const checkPendingBlock = () => {
+            blockTimer = null;
             const targets = Array.from(pendingNodes).filter(n => {
                 let p = n.parentNode;
                 while (p) {
@@ -180,21 +183,23 @@ const C = {
                 }
                 return true;
             });
-            targets.forEach(n => {
-                if (n.isConnected) {
-                    if (n.matches?.('li, a')) hide(n);
-                    if (n.querySelectorAll) n.querySelectorAll('li, a').forEach(hide);
-                }
+            const items = new Set(); // 待检查的 li/a
+            [...targets, ...pendingUp].forEach(n => {
+                if (!n.isConnected) return;
+                for (let p = n.closest('li, a'); p; p = p.parentElement?.closest('li, a')) items.add(p);
             });
+            targets.forEach(n => { if (n.isConnected) n.querySelectorAll('li, a').forEach(c => items.add(c)); });
+            items.forEach(hide);
             pendingNodes.clear();
+            pendingUp.clear();
         };
-        const queueBlock = (nodes) => {
-            let hasElement = false;
-            nodes.forEach(n => { if (n.nodeType === 1) { pendingNodes.add(n); hasElement = true; } });
-            if (hasElement) {
-                cancelAnimationFrame(blockTimer);
-                blockTimer = requestAnimationFrame(checkPendingBlock);
-            }
+        const scheduleBlock = () => { if (!blockTimer) blockTimer = requestAnimationFrame(checkPendingBlock); };
+        const queueBlock = (nodes, parent) => {
+            nodes.forEach(n => {
+                if (n.nodeType === 1) pendingNodes.add(n);
+                else if (n.nodeType === 3 && parent) pendingUp.add(parent);
+            });
+            if (pendingNodes.size || pendingUp.size) scheduleBlock();
         };
         const handleColorNode = (n) => {
             if (n.nodeType !== 1) return;
@@ -203,14 +208,20 @@ const C = {
         };
         new MutationObserver(ms => ms.forEach(m => {
             if (m.type === 'attributes') {
-                if (State.color && m.attributeName === 'href' && m.target.tagName === 'A' && visitedMap.has(m.target.href)) {
+                if (State.color && m.target.tagName === 'A' && visitedMap.has(m.target.href)) {
                     m.target.classList.add('gm-visited');
                 }
+                if (State.block) { pendingUp.add(m.target); scheduleBlock(); }
+                return;
+            }
+            if (m.type === 'characterData') {
+                const p = m.target.parentElement;
+                if (p) { pendingUp.add(p); scheduleBlock(); }
                 return;
             }
             if (State.color) m.addedNodes.forEach(handleColorNode);
-            if (State.block) queueBlock(m.addedNodes);
-        })).observe(document.documentElement, {childList:true, subtree:true, attributes: State.color, attributeFilter:['href']});
+            if (State.block) queueBlock(m.addedNodes, m.target.nodeType === 1 ? m.target : null);
+        })).observe(document.documentElement, {childList:true, subtree:true, characterData: State.block, attributes: true, attributeFilter:['href']});
         if (State.block && document.body) queueBlock([document.body]);
     }
     const waitUntil = async (conditionFn, actionFn) => {
@@ -230,6 +241,7 @@ const C = {
         const resReg = new RegExp(C.Res.replace(/\s+/g, ''), 'i');
         const fpsReg = /60帧|高帧率|高码率/;
         let videoStates = new WeakMap();
+        const speedBound = new WeakSet(); // 已绑定倍速监听的视频
         let hasExecutedLayout = false;
         const isAlreadyWebFull = () => {
             if (document.fullscreenElement) return true;
@@ -256,9 +268,7 @@ const C = {
             const state = videoStates.get(v) || {};
             if(!State.video || state.qual) return;
             videoStates.set(v, { ...state, qual: true });
-            if(v.setPlaybackQualityRange) {
-                v.setPlaybackQualityRange(C.Res, C.Res);
-            } else if(isYT) {
+            if(isYT) {
                 try {
                     const btn = document.querySelector('.ytp-settings-button');
                     if(btn) {
@@ -322,6 +332,8 @@ const C = {
             if(!State.video || state.speed) return;
             videoStates.set(v, { ...state, speed: true });
             if(v.playbackRate !== C.Speed) v.playbackRate = C.Speed;
+            if(speedBound.has(v)) return;
+            speedBound.add(v);
             v.addEventListener('ratechange', () => {
                 if (State.video && v.playbackRate !== C.Speed) v.playbackRate = C.Speed;
             });
@@ -354,10 +366,7 @@ const C = {
         const allowEvent = e => {
             e.stopPropagation();
         };
-        ['copy', 'cut', 'paste', 'contextmenu', 'selectstart', 'dragstart'].forEach(t => {
-            window.addEventListener(t, allowEvent, true);
-            document.addEventListener(t, allowEvent, true);
-        });
+        ['copy', 'cut', 'paste', 'contextmenu', 'selectstart', 'dragstart'].forEach(t => window.addEventListener(t, allowEvent, true));
         const handleKey = e => {
             if ((e.ctrlKey || e.metaKey) && ['c', 'x', 'v', 'a'].includes(e.key?.toLowerCase())) {
                 e.stopPropagation();
@@ -381,9 +390,8 @@ const C = {
         if (pasteInitialized) return;
         pasteInitialized = true;
         const getActiveEl = () => {
-            let el = document.activeElement;
-            while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
-            if (el?.tagName === 'IFRAME') try { return el.contentDocument.activeElement; } catch(e){ return el; }
+            let el = document.activeElement, next;
+            while ((next = el?.shadowRoot?.activeElement || el?.contentDocument?.activeElement)) el = next;
             return el;
         };
         const setNativeValue = (el, value) => {
@@ -392,14 +400,15 @@ const C = {
         };
         const doPaste = async (el, text) => {
             if (!el || !text) return;
-            const html = text.replace(/\n/g, '<br>');
-            const UE = window.UE || window.parent?.UE;
+            const html = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r?\n/g, '<br>');
+            const UE = unsafeWindow.UE, CKE = unsafeWindow.CKEDITOR;
+            const doc = el.ownerDocument; // 目标元素所在文档
             if (UE?.instants) for (let i in UE.instants) if (UE.instants[i].isFocus?.()) return UE.instants[i].execCommand('insertHtml', html);
-            if (window.CKEDITOR) for (let i in window.CKEDITOR.instances) if (window.CKEDITOR.instances[i].focusManager.hasFocus) return window.CKEDITOR.instances[i].insertHtml(html);
-            if (el !== document.activeElement) el.focus();
+            if (CKE) for (let i in CKE.instances) if (CKE.instances[i].focusManager.hasFocus) return CKE.instances[i].insertHtml(html);
+            if (el !== doc.activeElement) el.focus();
             if (el.isContentEditable || el.tagName === 'BODY') {
-                if (document.execCommand('insertHTML', false, html)) return;
-                if (document.execCommand('insertText', false, text)) return;
+                if (doc.execCommand('insertHTML', false, html)) return;
+                if (doc.execCommand('insertText', false, text)) return;
                 el.innerText = text; return;
             }
             let s = 0, e = 0, v = el.value || '';
@@ -427,6 +436,7 @@ const C = {
                 e.stopPropagation();
                 const target = getActiveEl();
                 if (!target || (target === document.body && !target.isContentEditable)) return alert('请先点击选中输入框！');
+                if (target.tagName === 'IFRAME') return alert('不支持向跨域框架内粘贴！');
                 try {
                     await doPaste(target, await navigator.clipboard.readText());
                     btn.style.background = '#27ae60'; btn.innerHTML = '✅ 成功';
